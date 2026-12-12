@@ -18,6 +18,29 @@ def z_score(series):
     std = series.std()
     return (series - series.mean()) / std if std != 0 else pd.Series(0.0, index=series.index)
 
+def score_rows(g, cssf_thr):
+    """Add screening and ranking fields to a frame of per-fund model outputs."""
+    # Daily-return screening. These legacy field names are used by the dashboard.
+    g["abs_return"]       = g["daily_return"].abs()
+    g["is_cssf_breach"]   = g["abs_return"] > cssf_thr
+    g["breach_magnitude"] = (g["abs_return"] - cssf_thr).clip(lower=0)
+
+    # Combined statistical flag
+    g["is_statistical_flag"] = (
+        (g["z_score"].abs() > Z_THRESHOLD) | g["iso_flag"] | g["lof_flag"]
+    )
+
+    # Composite risk score 0-100
+    z_norm    = (g["z_score"].abs() / Z_THRESHOLD).clip(upper=1)
+    cssf_norm = (g["abs_return"] / (cssf_thr * 5)).clip(upper=1)
+    g["risk_score"] = (
+        0.30 * g["isolation_score"] * 100 +
+        0.20 * g["lof_score"]       * 100 +
+        0.25 * z_norm               * 100 +
+        0.25 * cssf_norm            * 100
+    ).round(2)
+
+
 def run_anomaly_detection():
     engine = get_engine()
     df = pd.read_sql("""
@@ -67,25 +90,7 @@ def run_anomaly_detection():
         g["lof_score"] = (raw_lof - min_lof) / (max_lof - min_lof + 1e-9)
         g["lof_flag"]  = lof_preds == -1
 
-        # Daily-return screening. These legacy field names are used by the dashboard.
-        g["abs_return"]       = g["daily_return"].abs()
-        g["is_cssf_breach"]   = g["abs_return"] > cssf_thr
-        g["breach_magnitude"] = (g["abs_return"] - cssf_thr).clip(lower=0)
-
-        # Combined statistical flag
-        g["is_statistical_flag"] = (
-            (g["z_score"].abs() > Z_THRESHOLD) | g["iso_flag"] | g["lof_flag"]
-        )
-
-        # Composite risk score 0-100
-        z_norm    = (g["z_score"].abs() / Z_THRESHOLD).clip(upper=1)
-        cssf_norm = (g["abs_return"] / (cssf_thr * 5)).clip(upper=1)
-        g["risk_score"] = (
-            0.30 * g["isolation_score"] * 100 +
-            0.20 * g["lof_score"]       * 100 +
-            0.25 * z_norm               * 100 +
-            0.25 * cssf_norm            * 100
-        ).round(2)
+        score_rows(g, cssf_thr)
 
         flagged = g[g["is_statistical_flag"] | g["is_cssf_breach"]].copy()
         log.info(f"{fund_name}: {len(flagged)} flagged rows")
@@ -105,7 +110,7 @@ def run_anomaly_detection():
                     :nav_id, :fund_id, :price_date, :nav_value, :daily_return,
                     :z_score, :isolation_score, :lof_score, :risk_score,
                     :is_stat, :is_cssf, :cssf_thr, :breach, :regime
-                ) ON CONFLICT DO NOTHING
+                ) ON CONFLICT (nav_id) DO NOTHING
             """), {
                 "nav_id":          int(row.nav_id),
                 "fund_id":         int(row.fund_id),
@@ -124,7 +129,7 @@ def run_anomaly_detection():
             })
         conn.commit()
 
-    log.info(f"Total anomalies written to fact_anomalies: {len(df_flagged)}")
+    log.info(f"Flagged rows considered for insertion: {len(df_flagged)}")
 
 if __name__ == "__main__":
     run_anomaly_detection()

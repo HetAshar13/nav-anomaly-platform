@@ -32,7 +32,7 @@ CREATE TABLE IF NOT EXISTS fact_nav_pricing (
 
 CREATE TABLE IF NOT EXISTS fact_anomalies (
     anomaly_id           SERIAL PRIMARY KEY,
-    nav_id               INT REFERENCES fact_nav_pricing(nav_id),
+    nav_id               INT NOT NULL REFERENCES fact_nav_pricing(nav_id),
     fund_id              INT REFERENCES dim_fund(fund_id),
     price_date           DATE    NOT NULL,
     nav_value            FLOAT,
@@ -57,3 +57,21 @@ CREATE INDEX IF NOT EXISTS idx_nav_fund_date ON fact_nav_pricing(fund_id, price_
 CREATE INDEX IF NOT EXISTS idx_anomaly_risk   ON fact_anomalies(risk_score DESC);
 CREATE INDEX IF NOT EXISTS idx_anomaly_cssf   ON fact_anomalies(is_cssf_breach);
 CREATE INDEX IF NOT EXISTS idx_anomaly_date   ON fact_anomalies(price_date);
+
+-- Apply the same invariant to existing demo databases. Never choose a
+-- surviving analyst decision automatically when a legacy key is ambiguous.
+DO $guard$
+DECLARE
+    conflicts INTEGER;
+BEGIN
+    SELECT count(*) INTO conflicts FROM (
+        SELECT nav_id FROM fact_anomalies GROUP BY nav_id
+        HAVING nav_id IS NULL OR count(*) > 1
+    ) AS invalid_keys;
+    IF conflicts > 0 THEN
+        RAISE EXCEPTION 'Found % duplicate or null NAV keys. Inspect the conflicting alerts before migration.', conflicts;
+    END IF;
+END
+$guard$;
+ALTER TABLE fact_anomalies ALTER COLUMN nav_id SET NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_anomaly_nav ON fact_anomalies(nav_id);
